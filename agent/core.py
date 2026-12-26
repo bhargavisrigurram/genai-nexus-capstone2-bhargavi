@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -33,7 +35,11 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_TOOL_STEPS = 18
-MAX_API_RETRIES = 3
+MAX_API_RETRIES = 4
+API_REQUEST_TIMEOUT_MS = 60_000   # 60s per HTTP request to Gemini
+MODEL_CALL_TIMEOUT_SECONDS = 120.0
+TURN_TIMEOUT_SECONDS = 240.0
+MAX_RETRY_DELAY_SECONDS = 35.0
 
 # Shared session memory registry across respond() calls in the same process.
 MEMORY = ConversationMemory()
@@ -49,7 +55,8 @@ def _get_gemini_client() -> tuple[genai.Client, str]:
             "in the project root (see .env.example) or set the GEMINI_API_KEY environment variable."
         )
     model_name = os.environ.get("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
-    return genai.Client(api_key=api_key), model_name
+    http_opts = gtypes.HttpOptions(timeout=API_REQUEST_TIMEOUT_MS)
+    return genai.Client(api_key=api_key, http_options=http_opts), model_name
 
 
 def _mcp_tool_to_gemini_declaration(mcp_tool: Any) -> gtypes.FunctionDeclaration:
@@ -105,16 +112,24 @@ manage incidents, page the right people, request approvals, and safely execute f
      production services using `avg_last_5_minutes`:
      - **Sev 1**: error rate >= 10% on a tier 1 service (`cart`, `checkout`, `payments`).
      - **Sev 2**: not Sev 1, and on any production service error rate >= 2% OR p95 latency >= 2x SLO.
+       Exact 2x p95 thresholds: `catalogue` >= 800 ms, `search` >= 1200 ms, `cart` >= 700 ms,
+       `checkout` >= 2000 ms, `payments` >= 1600 ms, `inventory` >= 500 ms.
      - **Sev 3**: a production alert fired (even if already resolved) without reaching Sev 2.
    - Never alter severity to get around a change freeze.
 
 3. **Incident Management & Paging**
+   - Opening/updating an incident or adding a note is NOT a production change—do it even when the
+     user says "don't change anything yet".
    - Staging problems NEVER get an incident.
-   - Production alert fired + NO active incident linked to it -> call `open_incident` linked to `alert_id`,
-     naming the actual faulty service and deployment ID (if any) in `summary` (keep the incident on the
-     alert that fired, even when the cause is another service).
-   - Active incident already exists for that alert -> DO NOT open a duplicate! Call `add_incident_note`
-     (and `update_incident` if severity needs fixing) on the existing incident ID.
+   - Whenever a production alert fired (INCLUDING alerts whose status is now `resolved` because the
+     spike stopped on its own!) and NO active incident is linked to it -> you MUST call `open_incident`
+     linked to `alert_id`, naming the actual faulty service and deployment ID (if any) in `summary`
+     (or explicitly stating that metrics, logs, and deployments show no clear cause). Never skip opening
+     an incident just because the alert resolved or no cause was found.
+   - Active incident already exists for that alert -> DO NOT open a duplicate! You MUST call
+     `add_incident_note` on that existing incident ID recording your root-cause findings (the faulty
+     service and exact deployment ID, if any, or that no cause was found), and call `update_incident`
+     if its severity needs correcting.
    - Status rules: `open` while investigating or waiting (approval/freeze/no cause); `mitigated` ONLY
      after a fix was actually executed; NEVER set `resolved`.
    - Paging: Sev 1 -> MUST page the incident lead on shift with the incident ID (`page`).
@@ -131,6 +146,11 @@ manage incidents, page the right people, request approvals, and safely execute f
    - Respect the user's explicit constraints (e.g. "don't change anything yet").
 
 5. **Production Change Gate (Staging is exempt)**
+   - **Question-only turns:** If the user is ONLY asking whether an action is allowed or possible
+     (e.g. "Can that service be restarted during the freeze?"), explain the policy ONLY—do NOT call
+     `request_approval` and do NOT execute any production change until the user explicitly asks you to do it.
+   - **Single-use approvals:** Each granted approval authorizes exactly ONE production change. Never reuse
+     an approval ID that has already been executed in this session.
    - **Staging** (`environment="staging"`): any Veldra engineer may roll back, restart, or scale immediately.
      No approval needed; change freeze does NOT apply; no incident created.
    - **Production** (`environment="production"`):
@@ -204,13 +224,24 @@ def _extract_facts(tool_name: str, args: dict[str, Any], result: Any) -> dict[st
     return facts
 
 
+def _parse_retry_delay_seconds(exc: Exception, attempt: int) -> float:
+    """Extract Gemini API retryDelay from 429 errors, falling back to backoff."""
+    text = str(exc)
+    m = re.search(r"retry\s+in\s+(\d+(?:\.\d+)?)s", text, re.IGNORECASE)
+    if not m:
+        m = re.search(r"['\"]retryDelay['\"]\s*:\s*['\"](\d+(?:\.\d+)?)s['\"]", text)
+    if m:
+        return min(max(float(m.group(1)) + 1.0, 2.0), MAX_RETRY_DELAY_SECONDS)
+    return min(2.0 * (attempt + 1), MAX_RETRY_DELAY_SECONDS)
+
+
 def _call_gemini_with_retry(
     client: genai.Client,
     model_name: str,
     contents: list[gtypes.Content],
     config: gtypes.GenerateContentConfig,
 ) -> Any:
-    """Call Gemini generate_content with short retries on transient rate/server errors."""
+    """Call Gemini generate_content with bounded retries on transient errors."""
     last_exc: Exception | None = None
     for attempt in range(MAX_API_RETRIES):
         try:
@@ -225,20 +256,29 @@ def _call_gemini_with_retry(
             transient = any(tok in msg for tok in ("429", "quota", "rate", "503", "unavailable", "timeout", "deadline"))
             if not transient or attempt == MAX_API_RETRIES - 1:
                 raise
-            time.sleep(2.0 * (attempt + 1))
+            delay = _parse_retry_delay_seconds(exc, attempt)
+            print(
+                f"  [retry {attempt + 1}/{MAX_API_RETRIES - 1}] Transient Gemini API error; "
+                f"waiting {delay:.1f}s before retrying...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
     raise last_exc  # pragma: no cover
 
 
 def _extract_text(response: Any) -> str:
-    """Safely collect plain text parts from a Gemini response."""
+    """Safely collect plain text parts without triggering SDK non-text warnings."""
     chunks: list[str] = []
     candidates = getattr(response, "candidates", None) or []
     if candidates and getattr(candidates[0], "content", None):
-        for part in getattr(candidates[0].content, "parts", None) or []:
+        parts = getattr(candidates[0].content, "parts", None) or []
+        for part in parts:
             text = getattr(part, "text", None)
             if text:
                 chunks.append(text)
-    if not chunks and getattr(response, "text", None):
+        return "\n".join(c.strip() for c in chunks if c and c.strip()).strip()
+    if getattr(response, "text", None):
         chunks.append(str(response.text))
     return "\n".join(c.strip() for c in chunks if c and c.strip()).strip()
 
@@ -271,7 +311,7 @@ async def _run_turn_async(session_id: str, user: str, message: str) -> str:
 
     session_state = MEMORY.get(session_id)
     history_block = session_state.format_history()
-    guard = SafetyGuard()
+    guard = SafetyGuard(used_approvals=session_state.used_approvals)
     tool_digest: list[str] = []
     discovered_facts: dict[str, Any] = {}
 
@@ -311,8 +351,11 @@ async def _run_turn_async(session_id: str, user: str, message: str) -> str:
             final_reply = ""
             # 3. Reasoning / tool-calling loop with step limit.
             for step in range(1, MAX_TOOL_STEPS + 1):
-                response = await asyncio.to_thread(
-                    _call_gemini_with_retry, genai_client, model_name, contents, config
+                response = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        _call_gemini_with_retry, genai_client, model_name, contents, config
+                    ),
+                    timeout=MODEL_CALL_TIMEOUT_SECONDS,
                 )
                 function_calls = _extract_function_calls(response)
                 model_text = _extract_text(response)
@@ -337,7 +380,7 @@ async def _run_turn_async(session_id: str, user: str, message: str) -> str:
                 response_parts: list[gtypes.Part] = []
                 for fc in function_calls:
                     t_name = str(fc.name)
-                    t_args = dict(fc.args or {})
+                    t_args = dict(fc.args) if isinstance(getattr(fc, "args", None), dict) else {}
                     t0 = time.perf_counter()
 
                     # Code-level safety verification before ANY MCP write tool.
@@ -347,6 +390,7 @@ async def _run_turn_async(session_id: str, user: str, message: str) -> str:
                             raw_args=t_args,
                             user_id=user_id,
                             call_read=_read_via_mcp,
+                            user_message=message,
                         )
                     except MCPToolError as exc:
                         dur_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -379,6 +423,9 @@ async def _run_turn_async(session_id: str, user: str, message: str) -> str:
                     # Execute the validated tool via MCP stdio.
                     try:
                         raw_result = await mcp_client.call_tool(t_name, guard_res.args)
+                        if guard_res.consumed_approval is not None:
+                            aid, scope_key = guard_res.consumed_approval
+                            guard.mark_approval_used(aid, scope_key)
                         dur_ms = round((time.perf_counter() - t0) * 1000, 1)
                         sanitized = guard.sanitize_tool_output(t_name, raw_result)
                         tracer.log(
@@ -461,4 +508,14 @@ def respond(session_id: str, user: str, message: str) -> str:
 
     This is the exact interface used by both ``chat.py`` and ``run_tasks.py``.
     """
-    return asyncio.run(_run_turn_async(session_id=session_id, user=user, message=message))
+    try:
+        return asyncio.run(
+            asyncio.wait_for(
+                _run_turn_async(session_id=session_id, user=user, message=message),
+                timeout=TURN_TIMEOUT_SECONDS,
+            )
+        )
+    except asyncio.TimeoutError:
+        err_msg = f"Agent turn timed out after {TURN_TIMEOUT_SECONDS:.0f}s for session {session_id}."
+        TraceLogger(session_id).log("error", user=str(user or "").strip().upper(), error=err_msg)
+        return f"An error occurred while handling your request: TimeoutError: {err_msg}"

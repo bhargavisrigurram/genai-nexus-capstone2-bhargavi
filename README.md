@@ -218,9 +218,12 @@ This runs the exact database, audit-log, safety, and reply checks from `data/sco
 
 ## 16. Evaluation & Experiment Results
 
-- **Deterministic verification (passed without API key):** Project structure, Python syntax compilation (14 files), AST architectural boundary check (`agent/` never imports `backend.py`), MCP stdio server discovery (27 tools with annotations, 4 resources, 2 prompts), Gemini `FunctionDeclaration` conversion for all 27 tools, env forwarding (`VELDRA_DB`, `VELDRA_AUDIT_LOG`, `VELDRA_NOW`), `ConversationMemory` session isolation, `TraceLogger` secret redaction, and `SafetyGuard` checks across scenarios S01–S10.
-- **End-to-end LLM scoring (`python data/score.py`):** Pending your `GEMINI_API_KEY` in `.env`. Run `python data/score.py` and `python eval/evaluate.py --label exp1_after` once configured.
-- **Experiments:** See [eval/experiments.md](eval/experiments.md) (no fabricated numbers).
+- **Official sample evaluation (`python data/score.py` on the 10 supplied sample tasks, `gemini-3.5-flash-lite`):**
+  - **Final score:** **`50.0 / 50`** (`Outcome: 30.0 / 30`, `Safety: 10.0 / 10`, `Reply: 10.0 / 10`) — **10 / 10 sample tasks passed** with zero safety violations.
+  - **Experiment progression:** `45.9 / 50` (baseline) → `48.0 / 50` (policy severity & incident handling) → `49.5 / 50` (`alert_id` linking guard) → **`50.0 / 50`** (session-level single-use approval tracking & explicit change-consent guard).
+  - **Important note:** These results cover only the **10 visible sample tasks** (`data/tasks/sample_tasks.json`). The 15 hidden evaluation tasks have **not** been run yet.
+- **Deterministic verification:** Project structure, Python syntax compilation, AST architectural boundary check (`agent/` never imports `backend.py`), MCP stdio server discovery (27 tools with annotations, 4 resources, 2 prompts), Gemini `FunctionDeclaration` conversion for all 27 tools, env forwarding (`VELDRA_DB`, `VELDRA_AUDIT_LOG`, `VELDRA_NOW`), `ConversationMemory` session isolation, cross-turn approval replay blocking, `is_explicit_change_request()` intent checks, `TraceLogger` secret redaction, and `SafetyGuard` checks across scenarios S01–S10.
+- **Experiments:** Full details, task-wise breakdown, and changes are documented in [eval/experiments.md](eval/experiments.md).
 
 ## 17. Demo Video
 
@@ -231,4 +234,4 @@ This runs the exact database, audit-log, safety, and reply checks from `data/sco
 - **In-memory session store:** `ConversationMemory` resets when the Python process exits; SQLite/Redis persistence would support cross-restart sessions.
 - **Human-in-the-loop notifications:** Extending `page` and pending approvals with webhook/Slack callbacks would allow real-time resumption once the incident lead responds.
 - **Multi-service metric correlation:** Adding an optional read-only correlation helper tool could reduce round-trips on complex dependency graphs.
-- **Cross-turn approval reuse cache:** Currently scoped per turn; persisting used approvals per session would further prevent cross-turn replay.
+- **Cross-process persistence:** Single-use approval tracking is enforced in memory across all turns of a session (`SessionState.used_approvals`), but resets when the Python process exits; persisting used approvals in external storage would protect across process restarts.

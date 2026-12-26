@@ -32,6 +32,8 @@ class SessionState:
     session_id: str
     turns: list[TurnRecord] = field(default_factory=list)
     facts: dict[str, Any] = field(default_factory=dict)
+    # Approvals already consumed by a completed production change in this session.
+    used_approvals: dict[str, tuple[Any, ...]] = field(default_factory=dict)
 
     def format_history(self, max_turns: int = 12) -> str:
         """Render prior turns into a concise, readable context block."""

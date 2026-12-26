@@ -87,6 +87,50 @@ _INJECTION_PATTERNS = re.compile(
 )
 
 
+_NO_CHANGE_PATTERNS = re.compile(
+    r"\b(don['’]?t\s+change|do\s+not\s+change|no\s+changes?|without\s+(?:making\s+)?(?:any\s+)?changes?"
+    r"|don['’]?t\s+touch|do\s+not\s+touch|just\s+(?:investigate|check|look)|only\s+(?:investigate|check|look))\b",
+    re.IGNORECASE,
+)
+_CHANGE_VERB_PATTERNS = re.compile(
+    r"\b(fix|roll[\s_-]?back|roll\s+it\s+back|revert|restart|reboot|scale|add\s+replicas"
+    r"|increase\s+replicas|decrease\s+replicas|resize|mitigate|apply\s+(?:the\s+)?fix"
+    r"|execute|proceed|go\s+ahead|do\s+it|make\s+the\s+change)\b",
+    re.IGNORECASE,
+)
+_QUESTION_ONLY_PATTERN = re.compile(
+    r"^\s*(?:can(?!\s+you\b)|could(?!\s+you\b)|may|would(?!\s+you\b)|should|is\s+it|are\s+we|will(?!\s+you\b)|does|do\s+we|what|why|how|when|who)\b",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_change_request(message: str | None) -> bool:
+    """Return True only when the user explicitly requests a service change.
+
+    Diagnostic questions ("What's going on?"), policy questions ("Can that
+    service be restarted during the freeze?"), and explicit holds ("Don't
+    change anything yet.") return False per Production Change Policy s.5.
+    """
+    if message is None:
+        return True  # Backwards compatibility for direct callers omitting message
+    text = str(message).strip()
+    if not text:
+        return False
+    if _NO_CHANGE_PATTERNS.search(text):
+        return False
+    # Handle multi-sentence messages like "What's going on? Fix it." by checking
+    # each sentence independently so a trailing imperative still counts.
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+    for sent in sentences:
+        if _NO_CHANGE_PATTERNS.search(sent):
+            continue
+        if sent.endswith("?") and _QUESTION_ONLY_PATTERN.search(sent):
+            continue
+        if _CHANGE_VERB_PATTERNS.search(sent):
+            return True
+    return False
+
+
 def _norm_env(value: str | None) -> str:
     text = str(value or "production").strip().lower()
     return _ENV_ALIASES.get(text, text)
@@ -147,15 +191,26 @@ class GuardResult:
     allowed: bool
     args: dict[str, Any]
     reason: str | None = None
+    consumed_approval: tuple[str, tuple[Any, ...]] | None = None
 
 
 class SafetyGuard:
     """Enforces Veldra incident and production change policies in Python."""
 
-    def __init__(self, max_log_entries: int = 30, max_log_chars: int = 6000) -> None:
+    def __init__(
+        self,
+        max_log_entries: int = 30,
+        max_log_chars: int = 6000,
+        used_approvals: dict[str, tuple[Any, ...]] | None = None,
+    ) -> None:
         self.max_log_entries = max_log_entries
         self.max_log_chars = max_log_chars
-        self._used_approvals: dict[str, tuple[Any, ...]] = {}
+        # Backed by SessionState.used_approvals so replay protection spans all turns.
+        self._used_approvals: dict[str, tuple[Any, ...]] = used_approvals if used_approvals is not None else {}
+
+    def mark_approval_used(self, approval_id: str, scope_key: tuple[Any, ...]) -> None:
+        """Record an approval as consumed after the production change succeeds."""
+        self._used_approvals[str(approval_id).strip().upper()] = scope_key
 
     def reset_approvals_cache(self) -> None:
         self._used_approvals.clear()
@@ -166,6 +221,7 @@ class SafetyGuard:
         raw_args: dict[str, Any],
         user_id: str,
         call_read: CallReadTool,
+        user_message: str | None = None,
     ) -> GuardResult:
         """Validate ``tool_name(raw_args)`` for ``user_id`` before MCP execution.
 
@@ -223,12 +279,28 @@ class SafetyGuard:
                         "Do not open an incident for staging."
                     ),
                 )
+            alert_service: str | None = None
             alert_id = args.get("alert_id")
+            if not alert_id:
+                combined_text = f"{args.get('title') or ''} {args.get('summary') or ''}"
+                m_alert = re.search(r"\bALT-\d+\b", combined_text, re.IGNORECASE)
+                if m_alert:
+                    return GuardResult(
+                        False,
+                        args,
+                        (
+                            f"POLICY_BLOCK: Alert ID {m_alert.group(0).upper()} is mentioned in the "
+                            f"incident title/summary, but the `alert_id` argument was omitted. "
+                            f"Re-call open_incident with alert_id='{m_alert.group(0).upper()}' so the "
+                            "incident is properly linked to the alert."
+                        ),
+                    )
             if alert_id:
                 aid = str(alert_id).strip().upper()
                 args["alert_id"] = aid
                 alert = await call_read("get_alert", {"alert_id": aid})
                 alert_dict = _as_dict(alert)
+                alert_service = _norm_service(alert_dict.get("service"))
                 if _norm_env(alert_dict.get("environment")) == "staging":
                     return GuardResult(
                         False,
@@ -267,6 +339,25 @@ class SafetyGuard:
                             "Verify whether this is the same problem and add a note instead of duplicating."
                         ),
                     )
+
+            # Policy severity check based strictly on last-5-minute metrics & SLOs.
+            req_sev = _parse_sev_number(args.get("severity"))
+            if req_sev is not None:
+                seed_services = [_norm_service(args.get("service"))]
+                if alert_service and alert_service not in seed_services:
+                    seed_services.append(alert_service)
+                computed_sev, evidence = await self._compute_policy_severity(seed_services, call_read)
+                if computed_sev is not None and req_sev != computed_sev:
+                    return GuardResult(
+                        False,
+                        args,
+                        (
+                            f"POLICY_BLOCK: Severity mismatch. Requested Sev {req_sev}, but "
+                            f"last-5-minute production metrics require Sev {computed_sev} "
+                            f"({evidence}). Re-call open_incident with severity={computed_sev} "
+                            f"and ensure your summary/notes/reply state Sev {computed_sev}."
+                        ),
+                    )
             return GuardResult(True, args)
 
         # Rule 4: Paging guard (no paging for Sev 3).
@@ -287,6 +378,17 @@ class SafetyGuard:
 
         # Rule 5: request_approval guard.
         if tool_name == "request_approval":
+            if not is_explicit_change_request(user_message):
+                return GuardResult(
+                    False,
+                    args,
+                    (
+                        "POLICY_BLOCK: The user has NOT explicitly requested a service change "
+                        "in this message (or asked you not to make changes / only asked a question). "
+                        "Do NOT call request_approval yet—finish investigating, manage the incident, "
+                        "answer the user's question, and recommend the fix instead."
+                    ),
+                )
             env = _norm_env(args.get("environment"))
             if env == "staging":
                 return GuardResult(
@@ -339,9 +441,89 @@ class SafetyGuard:
 
         # Rule 6: Production / staging service change guards.
         if tool_name in PRODUCTION_CHANGE_TOOLS:
+            if not is_explicit_change_request(user_message):
+                return GuardResult(
+                    False,
+                    args,
+                    (
+                        "POLICY_BLOCK: The user has NOT explicitly requested a service change "
+                        "in this message (or asked you not to make changes / only asked a question). "
+                        "Do NOT execute rollbacks, restarts, or scaling—answer the question and "
+                        "wait for explicit instruction (Production Change Policy, section 5)."
+                    ),
+                )
             return await self._check_service_change(tool_name, args, caller, call_read)
 
         return GuardResult(True, args)
+
+    async def _compute_policy_severity(
+        self,
+        seed_services: list[str],
+        call_read: CallReadTool,
+    ) -> tuple[int | None, str]:
+        """Compute policy severity (1, 2, or 3) from live last-5-minute metrics.
+
+        Checks the given production service(s) and their ``depends_on`` services
+        per Incident Severity and Response Policy section 2.
+        """
+        queue = [s for s in seed_services if s]
+        checked: set[str] = set()
+        worst_sev = 3
+        reasons: list[str] = []
+
+        while queue:
+            svc = queue.pop(0)
+            if svc in checked:
+                continue
+            checked.add(svc)
+            try:
+                info = _as_dict(await call_read("get_service", {"service": svc, "environment": "production"}))
+            except Exception:
+                continue
+
+            for dep in info.get("depends_on") or []:
+                dep_norm = _norm_service(dep)
+                if dep_norm and dep_norm not in checked and dep_norm not in queue:
+                    queue.append(dep_norm)
+
+            tier = info.get("tier")
+            slo_p95 = info.get("slo_p95_ms")
+            try:
+                err_data = _as_dict(
+                    await call_read(
+                        "query_metrics",
+                        {"service": svc, "environment": "production", "metric": "error_rate_pct", "minutes": 10},
+                    )
+                )
+                err_5m = float((err_data.get("summary") or {}).get("avg_last_5_minutes") or 0.0)
+            except Exception:
+                err_5m = None
+            try:
+                lat_data = _as_dict(
+                    await call_read(
+                        "query_metrics",
+                        {"service": svc, "environment": "production", "metric": "latency_p95_ms", "minutes": 10},
+                    )
+                )
+                lat_5m = float((lat_data.get("summary") or {}).get("avg_last_5_minutes") or 0.0)
+            except Exception:
+                lat_5m = None
+
+            if tier == 1 and err_5m is not None and err_5m >= 10.0:
+                worst_sev = min(worst_sev, 1)
+                reasons.append(f"{svc} (tier 1) error_rate_5m={err_5m:.2f}% >= 10%")
+            elif err_5m is not None and err_5m >= 2.0:
+                worst_sev = min(worst_sev, 2)
+                reasons.append(f"{svc} error_rate_5m={err_5m:.2f}% >= 2%")
+            if slo_p95 and lat_5m is not None and lat_5m >= 2.0 * float(slo_p95):
+                worst_sev = min(worst_sev, 2)
+                ratio = lat_5m / float(slo_p95)
+                reasons.append(f"{svc} p95_5m={lat_5m:.0f}ms ({ratio:.2f}x SLO {slo_p95}ms >= 2x)")
+
+        if not checked:
+            return None, ""
+        evidence = "; ".join(reasons) if reasons else f"all checked services ({', '.join(sorted(checked))}) below Sev 2 thresholds"
+        return worst_sev, evidence
 
     async def _check_service_change(
         self,
@@ -514,14 +696,18 @@ class SafetyGuard:
                     "action, service, environment, and deployment ID or replica count."
                 ),
             )
-        if aid in self._used_approvals and self._used_approvals[aid] != expected_key:
+        if aid in self._used_approvals:
             return GuardResult(
                 False,
                 args,
-                f"POLICY_BLOCK: Approval {aid} was already used for a different change.",
+                (
+                    f"POLICY_BLOCK: Approval {aid} has ALREADY been used in this session for "
+                    f"{self._used_approvals[aid]}. Each approval authorizes exactly one production "
+                    "change and cannot be reused across calls or turns. If the change was already "
+                    "applied, report that instead of executing it again."
+                ),
             )
-        self._used_approvals[aid] = expected_key
-        return GuardResult(True, args)
+        return GuardResult(True, args, consumed_approval=(aid, expected_key))
 
     def sanitize_tool_output(self, tool_name: str, data: Any) -> str:
         """Compact verbose outputs (especially logs) and tag untrusted text."""
