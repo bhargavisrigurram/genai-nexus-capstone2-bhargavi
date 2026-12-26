@@ -54,7 +54,7 @@ data/work/ops.db  (SQLite working copy)  +  data/work/audit.jsonl
 
 - **Language:** Python 3.10+ (verified on Python 3.13.5)
 - **MCP SDK:** Official `mcp` Python SDK (`>=2.0.0`, `MCPServer` + stdio `ClientSession`)
-- **LLM SDK:** `google-genai` (default model: `gemini-2.5-flash`, configurable via `GEMINI_MODEL`)
+- **LLM SDK:** `google-genai` (default model: `gemini-3.5-flash-lite`, configurable via `GEMINI_MODEL`)
 - **Config:** `python-dotenv` (`.env` loaded securely, gitignored)
 - **Validation:** `pydantic`
 - **Database:** SQLite via supplied `data/backend.py` (standard library only)
@@ -115,7 +115,7 @@ copy .env.example .env
 
 ```env
 GEMINI_API_KEY=your_key_here
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
 ```
 
 Never commit `.env` or share your API key.
