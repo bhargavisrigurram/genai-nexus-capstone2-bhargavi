@@ -227,7 +227,7 @@ This runs the exact database, audit-log, safety, and reply checks from `data/sco
 
 ## 17. Demo Video
 
-- **Demo Video Link:** _[Add link after recording]_
+- **Demo Video Link:*: https://drive.google.com/file/d/1d4xt2iqC73X1moGMTgtdU1Cu6WFY6KxI/view?usp=sharing
 
 ## 18. Limitations & Future Improvements
 
